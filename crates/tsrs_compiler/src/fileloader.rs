@@ -1282,37 +1282,16 @@ fn import_cache_key(
     file: P<SourceFile>,
     name: &'static str,
     mode: ResolutionMode,
+    attributes: Option<&'static str>,
 ) -> ModeAwareCacheKey {
     if opts.borrow_import_names {
         let source = file.text().as_bytes().as_ptr_range();
         let bytes = name.as_bytes().as_ptr_range();
         if source.start <= bytes.start && bytes.end <= source.end {
-            return ModeAwareCacheKey::new(name, mode);
+            return ModeAwareCacheKey::with_attributes(name, mode, attributes);
         }
     }
-    ModeAwareCacheKey::new(alloc_str(name), mode)
-}
-
-// The program caches cooked module specifiers, while the resolver receives
-// actual file names. Go's fs.ValidPath rejects unpaired WTF-8 surrogates.
-fn resolve_import(
-    resolver: &dyn Resolver,
-    module_name: &str,
-    file_name: &str,
-    mode: ResolutionMode,
-    redirect: Option<&dyn module::ResolvedProjectReference>,
-) -> Result<(P<ResolvedModule>, Vec<DiagAndArgs>), String> {
-    let bytes = tsrs_core::stringutil::js_string_as_wtf8(module_name);
-    let name = match &bytes {
-        std::borrow::Cow::Borrowed(_) => module_name,
-        std::borrow::Cow::Owned(value) => {
-            let Ok(name) = std::str::from_utf8(value) else {
-                return Ok((P::new(ResolvedModule::default()), Vec::new()));
-            };
-            name
-        }
-    };
-    resolver.resolve_module_name(name, file_name, mode, redirect)
+    ModeAwareCacheKey::with_attributes(alloc_str(name), mode, attributes)
 }
 
 /// A file with at least this many imports resolves them on the worker pool, `RESOLVE_CHUNK` at a time. One worker
@@ -1401,7 +1380,8 @@ pub(crate) fn prefetch_resolutions(
                     prepared: None,
                 });
             }
-            let resolution = resolve_import(resolver, module_name, &file_name, mode, redirect);
+            let resolution =
+                resolver.resolve_module_name_literal(entry, file, &file_name, mode, redirect);
             let mut prepared = None;
             if let Ok((resolved, _)) = &resolution
                 && resolved.is_resolved()
@@ -1474,8 +1454,16 @@ pub(crate) fn prefetch_resolutions(
                 Ok((resolved, _)) => *resolved,
                 Err(_) => P::new(ResolvedModule::default()),
             };
-            resolutions_in_file
-                .insert(import_cache_key(opts, file, entry.text(), import.mode), resolved_module);
+            let module_name = entry.text();
+            let attributes = (resolver.uses_import_attributes()
+                && !file.ambient_module_names().contains(&module_name))
+            .then(|| module::module_resolution_attributes_key(file, entry))
+            .flatten()
+            .map(alloc_str);
+            resolutions_in_file.insert(
+                import_cache_key(opts, file, module_name, import.mode, attributes),
+                resolved_module,
+            );
         }
     }
     Some(PrefetchedResolutions {
@@ -1810,14 +1798,15 @@ impl FileLoader {
                         };
                         let resolved_module = P::new(ResolvedModule::default());
                         resolutions_in_file.insert(
-                            import_cache_key(&self.opts, file, module_name, mode),
+                            import_cache_key(&self.opts, file, module_name, mode, None),
                             resolved_module,
                         );
                         resolutions_trace.extend(trace);
                         continue;
                     }
                     (
-                        resolve_import(&*self.resolver, module_name, &file_name, mode, redirect),
+                        self.resolver
+                            .resolve_module_name_literal(entry, file, &file_name, mode, redirect),
                         mode,
                         None,
                     )
@@ -1831,8 +1820,16 @@ impl FileLoader {
                         (P::new(ResolvedModule::default()), Vec::new())
                     }
                 };
-                resolutions_in_file
-                    .insert(import_cache_key(&self.opts, file, module_name, mode), resolved_module);
+                let attributes = self
+                    .resolver
+                    .uses_import_attributes()
+                    .then(|| module::module_resolution_attributes_key(file, entry))
+                    .flatten()
+                    .map(alloc_str);
+                resolutions_in_file.insert(
+                    import_cache_key(&self.opts, file, module_name, mode, attributes),
+                    resolved_module,
+                );
                 resolutions_trace.extend(trace);
 
                 if !resolved_module.is_resolved() {

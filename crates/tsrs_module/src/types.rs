@@ -1,7 +1,7 @@
 use std::fmt;
 
 use bitflags::bitflags;
-use tsrs_ast::Diagnostic;
+use tsrs_ast::{Diagnostic, Node, SourceFile};
 use tsrs_core::tspath;
 use tsrs_core::{CompilerOptions, P, PackedStr, ResolutionMode};
 use tsrs_vfs::FS;
@@ -15,6 +15,36 @@ pub trait ResolutionHost: Send + Sync {
 }
 
 pub trait Resolver: Send + Sync {
+    /// Opt in to import-attribute-aware per-file resolution caching.
+    fn uses_import_attributes(&self) -> bool {
+        false
+    }
+
+    /// Resolve a literal with its native import usage and source context.
+    fn resolve_module_name_literal(
+        &self,
+        module_specifier: P<Node>,
+        _containing_source_file: P<SourceFile>,
+        containing_file: &str,
+        resolution_mode: ResolutionMode,
+        redirected_reference: Option<&dyn ResolvedProjectReference>,
+    ) -> Result<(P<ResolvedModule>, Vec<DiagAndArgs>), String> {
+        // The program caches cooked module specifiers, while the resolver receives
+        // actual file names. Go's fs.ValidPath rejects unpaired WTF-8 surrogates.
+        let module_name = module_specifier.text();
+        let bytes = tsrs_core::stringutil::js_string_as_wtf8(module_name);
+        let name = match &bytes {
+            std::borrow::Cow::Borrowed(_) => module_name,
+            std::borrow::Cow::Owned(value) => {
+                let Ok(name) = std::str::from_utf8(value) else {
+                    return Ok((P::new(ResolvedModule::default()), Vec::new()));
+                };
+                name
+            }
+        };
+        self.resolve_module_name(name, containing_file, resolution_mode, redirected_reference)
+    }
+
     fn resolve_module_name(
         &self,
         module_name: &str,
@@ -43,13 +73,27 @@ pub trait Resolver: Send + Sync {
 #[repr(C, packed(4))]
 #[derive(Clone, Copy, Debug)]
 pub struct ModeAwareCacheKey {
+    /// Complete attribute syntax for an opted-in native resolver; absent for ordinary name/mode caches.
+    attributes: Option<PackedStr>,
     name: PackedStr,
     pub mode: ResolutionMode,
 }
 
 impl ModeAwareCacheKey {
     pub fn new(name: &'static str, mode: ResolutionMode) -> Self {
-        Self { name: PackedStr::new(name), mode }
+        Self::with_attributes(name, mode, None)
+    }
+
+    pub fn with_attributes(
+        name: &'static str,
+        mode: ResolutionMode,
+        attributes: Option<&'static str>,
+    ) -> Self {
+        Self { attributes: attributes.map(PackedStr::new), name: PackedStr::new(name), mode }
+    }
+
+    pub fn attributes(self) -> Option<&'static str> {
+        self.attributes.map(PackedStr::as_str)
     }
 
     pub fn name(self) -> &'static str {
@@ -59,7 +103,9 @@ impl ModeAwareCacheKey {
 
 impl PartialEq for ModeAwareCacheKey {
     fn eq(&self, other: &Self) -> bool {
-        self.name() == other.name() && self.mode == other.mode
+        self.attributes() == other.attributes()
+            && self.name() == other.name()
+            && self.mode == other.mode
     }
 }
 
@@ -67,12 +113,13 @@ impl Eq for ModeAwareCacheKey {}
 
 impl std::hash::Hash for ModeAwareCacheKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.attributes().hash(state);
         self.name().hash(state);
         self.mode.hash(state);
     }
 }
 
-const _: () = assert!(size_of::<ModeAwareCacheKey>() == 12);
+const _: () = assert!(size_of::<ModeAwareCacheKey>() == 20);
 
 pub trait ResolvedProjectReference: Send + Sync {
     fn mapper_extensions(&self) -> Vec<String> {
