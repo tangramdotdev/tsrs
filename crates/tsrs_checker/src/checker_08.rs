@@ -197,7 +197,7 @@ impl Checker {
         &mut self,
         enclosing_declaration: P<Node>,
         import_ref: P<Node>,
-        location_mode: &OnceCell<(P<SourceFile>, ResolutionMode)>,
+        location_mode: &OnceCell<(P<SourceFile>, ResolutionMode, Option<P<Node>>)>,
     ) -> Option<P<Symbol>> {
         let attributes = self.get_import_attributes_type_for_module_specifier(import_ref);
         let module_reference = external_module_reference_text(import_ref)?;
@@ -258,7 +258,10 @@ impl Checker {
             .or_insert_with(|| self.program.get_source_file_for_resolved_module(file_name))
     }
 
-    fn external_module_location_mode(&self, location: P<Node>) -> (P<SourceFile>, ResolutionMode) {
+    fn external_module_location_mode(
+        &self,
+        location: P<Node>,
+    ) -> (P<SourceFile>, ResolutionMode, Option<P<Node>>) {
         let importing_source_file = ast::get_source_file_of_node(location).unwrap();
         let mut context_specifier: Option<P<Node>> = None;
 
@@ -313,7 +316,7 @@ impl Checker {
             }
             _ => self.program.get_default_resolution_mode_for_file(importing_source_file),
         };
-        (importing_source_file, mode)
+        (importing_source_file, mode, context_specifier)
     }
 
     // checker.go:15399
@@ -345,7 +348,7 @@ impl Checker {
         error_node: Option<P<Node>>,
         is_for_augmentation: bool,
         import_attributes_type: Option<P<Type>>,
-        location_mode: Option<&OnceCell<(P<SourceFile>, ResolutionMode)>>,
+        location_mode: Option<&OnceCell<(P<SourceFile>, ResolutionMode, Option<P<Node>>)>>,
     ) -> Option<P<Symbol>> {
         if error_node.is_some() && module_reference.starts_with("@types/") {
             let without_at_type_prefix = &module_reference["@types/".len()..];
@@ -364,13 +367,21 @@ impl Checker {
         }
 
         let location = location.unwrap();
-        let (importing_source_file, mode) = match location_mode {
+        let (importing_source_file, mode, context_specifier) = match location_mode {
             Some(cached) => *cached.get_or_init(|| self.external_module_location_mode(location)),
             None => self.external_module_location_mode(location),
         };
 
-        let resolved_module =
-            self.program.get_resolved_module(importing_source_file, module_reference, mode);
+        let resolved_module = match context_specifier {
+            Some(specifier)
+                if ast::is_string_literal_like(specifier)
+                    && specifier.text() == module_reference =>
+            {
+                self.program
+                    .get_resolved_module_from_module_specifier(importing_source_file, specifier)
+            }
+            _ => self.program.get_resolved_module(importing_source_file, module_reference, mode),
+        };
         let is_resolved = resolved_module.is_some_and(|r| r.is_resolved());
 
         let mut resolution_diagnostic: Option<&'static Message> = None;
