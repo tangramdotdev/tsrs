@@ -1688,6 +1688,15 @@ impl Type {
         panic!("Unhandled case in Type.Mapper")
     }
 
+    /// The denormalized type that a union originates from, which keeps the aliased members that the union flattens.
+    #[inline]
+    pub fn union_origin(&self) -> Option<P<Type>> {
+        if !self.flags.get().intersects(TypeFlags::Union) {
+            return None;
+        }
+        self.as_union_type().origin()
+    }
+
     #[inline]
     pub fn types(&self) -> &'static [P<Type>] {
         let flags = self.flags.get();
