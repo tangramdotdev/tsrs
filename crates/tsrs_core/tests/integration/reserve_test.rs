@@ -113,3 +113,35 @@ fn advised_for_huge_pages(p: *mut u8) -> bool {
     }
     panic!("no mapping holds {:#x}", p.addr());
 }
+
+#[test]
+fn reserve_before_allocation() {
+    if !crate::isolated::in_child("reserve_test::reserve_before_allocation") {
+        return;
+    }
+    let address = tsrs_core::ARENA_RANGES[0].start;
+    let len = page_size();
+    // SAFETY: The hint never replaces a mapping, and the page is inaccessible.
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::without_provenance_mut(address),
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert_eq!(page.addr(), address);
+    let error = tsrs_core::try_reserve_arena().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    // SAFETY: The child owns this mapping and no references point into it.
+    assert_eq!(unsafe { libc::munmap(page, len) }, 0);
+
+    tsrs_core::try_reserve_arena().unwrap();
+    tsrs_core::try_reserve_arena().unwrap();
+    let chunk = alloc_chunk(GRANULE, false);
+    assert!(tsrs_core::ARENA_RANGES[0].contains(&chunk.addr()));
+    // SAFETY: The chunk is unused and has the original size.
+    unsafe { release_chunk(chunk, GRANULE) };
+}
