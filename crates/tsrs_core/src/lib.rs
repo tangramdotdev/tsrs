@@ -3,6 +3,23 @@ pub mod arena;
 pub mod ptr;
 #[cfg(compressed_ptrs)]
 pub mod reserve;
+
+/// The address ranges used by compressed pointers, empty for plain pointers.
+#[cfg(compressed_ptrs)]
+pub const ARENA_RANGES: &[std::ops::Range<usize>] = &[reserve::ARENA_RANGE];
+#[cfg(not(compressed_ptrs))]
+pub const ARENA_RANGES: &[std::ops::Range<usize>] = &[];
+
+/// Reserve the arena before other process-wide mappings. Repeated calls are harmless.
+///
+/// # Errors
+/// Returns an error if the fixed address range is unavailable. Plain pointers need no reservation.
+pub fn try_reserve_arena() -> std::io::Result<()> {
+    #[cfg(compressed_ptrs)]
+    reserve::try_reserve()?;
+    Ok(())
+}
+
 /// Whether `P<T>` is a 32-bit handle (`cfg(compressed_ptrs)`, see build.rs) rather than a reference.
 pub const COMPRESSED_PTRS: bool = cfg!(compressed_ptrs);
 /// True on targets that cannot start threads (wasm32 without atomics, such as `wasm32-wasip1`, where

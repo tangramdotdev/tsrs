@@ -1,7 +1,7 @@
 //! The process-wide address range behind compressed `P<T>` handles (`cfg(compressed_ptrs)`: on unix unless
 //! `plain-ptrs` is enabled, see build.rs; notes/mem-pointer-compression.md).
 //!
-//! The first chunk request reserves `RESERVE` bytes of address space with no access, and every arena chunk of every
+//! Startup or the first chunk request reserves `RESERVE` bytes of address space with no access, and every arena chunk of every
 //! thread arena and region is carved from it and committed on hand-out, so one `base()` turns any handle into an
 //! address: `base() + (handle << UNIT_SHIFT)`. The first `GRANULE` is never handed out, so handle 0 is never an
 //! object (the `Option<P<T>>` niche). Released chunks (region slabs) are decommitted and their ranges reused.
@@ -73,6 +73,8 @@ const _: () = assert!(
     "the arena must end below 128 GiB, where a 39-bit kernel starts bottom-up mappings"
 );
 
+pub(crate) const ARENA_RANGE: std::ops::Range<usize> = BASE_ADDR..BASE_ADDR + RESERVE;
+
 static RESERVED: AtomicBool = AtomicBool::new(false);
 
 /// The start of the reservation. A handle exists only after the first chunk, i.e. after the reservation.
@@ -121,8 +123,15 @@ fn fail(what: &str) -> ! {
     std::process::abort()
 }
 
-#[cfg(unix)]
-fn reserve() {
+pub(crate) fn try_reserve() -> std::io::Result<()> {
+    let chunks = CHUNKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    reserve(&chunks)
+}
+
+fn reserve(_chunks: &std::sync::MutexGuard<'_, Chunks>) -> std::io::Result<()> {
+    if RESERVED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     // SAFETY: a fresh anonymous mapping with no access at a hint; nothing else refers to it.
     let p = unsafe {
         libc::mmap(
@@ -135,18 +144,23 @@ fn reserve() {
         )
     };
     if p == libc::MAP_FAILED {
-        fail("could not reserve the arena address range");
+        return Err(std::io::Error::last_os_error());
     }
     if p.addr() != BASE_ADDR {
         // SAFETY: the mapping just made, unused.
         unsafe { libc::munmap(p, RESERVE) };
-        fail(&format!(
-            "the arena address range at {BASE_ADDR:#x} is taken (the system placed it at {:#x})",
-            p.addr()
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!(
+                "the arena address range at {BASE_ADDR:#x} is taken (the system placed it at {:#x})",
+                p.addr()
+            ),
         ));
     }
     // `base()` derives every arena pointer from the address.
     let _ = p.expose_provenance();
+    RESERVED.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -251,9 +265,8 @@ pub fn alloc_chunk(size: usize, huge: bool) -> *mut u8 {
     let align = if huge { HUGE_CHUNK } else { GRANULE };
     let size = size.next_multiple_of(align);
     let mut c = CHUNKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !RESERVED.load(Ordering::Relaxed) {
-        reserve();
-        RESERVED.store(true, Ordering::Relaxed);
+    if let Err(error) = reserve(&c) {
+        fail(&format!("could not reserve the arena address range: {error}"));
     }
     let base = base();
     let Some(off) = c.take(size, align) else {
